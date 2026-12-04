@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(target_os = "macos")]
+mod finder;
 mod svn;
 mod system_icons;
 
@@ -544,6 +546,8 @@ pub struct SvnStatus {
     pub path: String,
     #[serde(default)]
     pub directory: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
     pub status: String,
     pub status_code: String,
     pub prop_status: String,
@@ -658,7 +662,7 @@ async fn svn_status(
     path: String,
     force: Option<bool>,
 ) -> Result<Vec<SvnStatus>, String> {
-    svn::cached_status(
+    let entries = svn::cached_status(
         &path,
         force.unwrap_or(false),
         app.path()
@@ -667,7 +671,21 @@ async fn svn_status(
             .map(|path| path.join("workspace-status")),
     )
     .await
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?;
+    #[cfg(target_os = "macos")]
+    {
+        let entries = std::sync::Arc::new(entries);
+        let publish_entries = entries.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Err(error) = finder::publish(&app, &path, &publish_entries) {
+                tracing::warn!(%error, "failed to publish Finder badges");
+            }
+        })
+        .await;
+        return Ok(std::sync::Arc::unwrap_or_clone(entries));
+    }
+    #[cfg(not(target_os = "macos"))]
+    Ok(entries)
 }
 
 #[tauri::command]
@@ -1374,6 +1392,10 @@ fn main() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            #[cfg(target_os = "macos")]
+            finder::set_finder_workspaces,
+            #[cfg(target_os = "macos")]
+            finder::take_finder_action,
             system_icons::file_type_icon,
             configure_svn_executable,
             configure_svn_server_security,
@@ -1427,7 +1449,11 @@ fn main() {
         .expect("error while building tauri application")
         .run(|_app, _event| {
             #[cfg(target_os = "macos")]
-            if let tauri::RunEvent::Reopen { .. } = _event {
+            if match _event {
+                tauri::RunEvent::Reopen { .. } => true,
+                tauri::RunEvent::Opened { urls } => finder::receive(_app, urls),
+                _ => false,
+            } {
                 if let Some(window) = _app.get_webview_window("main") {
                     if let Err(error) = window
                         .unminimize()
