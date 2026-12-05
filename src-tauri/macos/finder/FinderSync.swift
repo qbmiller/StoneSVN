@@ -1,5 +1,6 @@
 import AppKit
 import FinderSync
+import os.log
 
 private struct WorkspaceStatus: Decodable {
     let scanned_at: TimeInterval
@@ -77,24 +78,73 @@ final class StoneSVNFinderSync: FIFinderSync {
 
     override func menu(for menuKind: FIMenuKind) -> NSMenu? {
         guard menuKind == .contextualMenuForItems || menuKind == .contextualMenuForContainer else { return nil }
-        let urls = controller.selectedItemURLs() ?? []
-        let target = urls.first ?? controller.targetedURL()
-        guard let target = target, let root = root(for: target.path),
-              urls.allSatisfy({ self.root(for: $0.path) == root }) else { return nil }
+        guard selectedWorkspace() != nil else { return nil }
         let menu = NSMenu()
-        for (title, action) in [("Open in StoneSVN", "workspace"), ("SVN Update…", "update"),
-                                ("SVN Commit…", "commit"), ("SVN Timeline", "log")] {
-            let item = NSMenuItem(title: localized(title), action: #selector(openWorkspace(_:)), keyEquivalent: "")
+        let actions: [(String, Selector, String, String)] = [
+            ("Open in StoneSVN", #selector(openWorkspace(_:)), "folder", "↗"),
+            ("SVN Update…", #selector(openUpdate(_:)), "arrow.down", "↓"),
+            ("SVN Commit…", #selector(openCommit(_:)), "arrow.up", "↑"),
+            ("SVN Timeline", #selector(openTimeline(_:)), "clock.arrow.circlepath", "◷"),
+        ]
+        for (title, action, symbol, fallback) in actions {
+            let item = NSMenuItem(title: localized(title), action: action, keyEquivalent: "")
             item.target = self
-            item.representedObject = handoffURL(action: action, root: root)
+            item.image = menuIcon(symbol: symbol, fallback: fallback)
             menu.addItem(item)
         }
         return menu
     }
 
-    @objc private func openWorkspace(_ item: NSMenuItem) {
-        guard let url = item.representedObject as? URL else { return }
-        NSWorkspace.shared.open(url)
+    private func selectedWorkspace() -> String? {
+        let urls = controller.selectedItemURLs() ?? []
+        let target = urls.first ?? controller.targetedURL()
+        guard let target = target, let root = root(for: target.path),
+              urls.allSatisfy({ self.root(for: $0.path) == root }) else { return nil }
+        return root
+    }
+
+    private func menuIcon(symbol: String, fallback: String) -> NSImage {
+        if #available(macOS 12.0, *),
+           let image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 14, weight: .medium)
+                .applying(.init(paletteColors: [.systemGreen]))) {
+            image.isTemplate = false
+            return image
+        }
+        return NSImage(size: NSSize(width: 16, height: 16), flipped: false) { _ in
+            let text = NSAttributedString(string: fallback, attributes: [
+                .font: NSFont.boldSystemFont(ofSize: 14),
+                .foregroundColor: NSColor.systemGreen,
+            ])
+            let size = text.size()
+            text.draw(at: NSPoint(x: (16 - size.width) / 2, y: (16 - size.height) / 2))
+            return true
+        }
+    }
+
+    // Finder dispatches the selector with a reconstructed menu item.
+    @objc private func openWorkspace(_ sender: Any?) { openView("workspace") }
+    @objc private func openUpdate(_ sender: Any?) { openView("update") }
+    @objc private func openCommit(_ sender: Any?) { openView("commit") }
+    @objc private func openTimeline(_ sender: Any?) { openView("log") }
+
+    private func openView(_ action: String) {
+        guard let root = selectedWorkspace(), let url = handoffURL(action: action, root: root) else {
+            os_log("Finder action has no registered working copy", type: .error)
+            return
+        }
+        if #available(macOS 10.15, *) {
+            // Always route to the app that contains this extension.
+            let application = Bundle(for: Self.self).bundleURL
+                .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            NSWorkspace.shared.open([url], withApplicationAt: application, configuration: .init()) { _, error in
+                if let error = error {
+                    os_log("Finder action failed to open StoneSVN: %{public}d", type: .error, (error as NSError).code)
+                }
+            }
+        } else if !NSWorkspace.shared.open(url) {
+            os_log("Finder action failed to open StoneSVN", type: .error)
+        }
     }
 
     private func handoffURL(action: String, root: String) -> URL? {
